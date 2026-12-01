@@ -25,7 +25,7 @@ RUN echo "yt-dlp refresh: $YTDLP_REFRESH" && pip install -U "yt-dlp[default]" bg
 
 RUN useradd --create-home --uid 1000 app
 WORKDIR /app
-COPY --chown=app:app mixer.py suggest.py bot.py ./
+COPY --chown=app:app mixer.py suggest.py meta.py bot.py ./
 
 USER app
 STOPSIGNAL SIGTERM

@@ -22,6 +22,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
                            Message, ReplyKeyboardMarkup)
 
+import meta
 import mixer
 import suggest
 
@@ -163,13 +164,16 @@ def fetch_url(url, folder, idx):
         info = ydl.extract_info(url, download=False)
         if "entries" in info:
             raise ValueError("Playlists are not supported, send a single track.")
+        # SoundCloud serves only a 30 s clip of some label tracks; yt-dlp names those formats *_preview
+        if "preview" in (info.get("format_id") or ""):
+            raise ValueError("The site only offers a 30 s preview of this track. Send the file or another link.")
         if (info.get("duration") or 0) > MAX_SEC:
             raise ValueError("That audio is longer than 10 minutes.")
         ydl.process_ie_result(info, download=True)
     files = list(folder.glob(f"{idx}-url.*"))
     if not files:
         raise ValueError("Download produced no file (too large?).")
-    return files[0], info.get("title")
+    return files[0], info
 
 
 async def edit(msg, text):
@@ -280,6 +284,24 @@ async def got_name(msg: Message, state: FSMContext):
         name = parse_name(msg.text)
     except ValueError as e:
         return await msg.answer(f"{e} Send another name.")
+    await set_name(msg, state, name)
+
+
+@dp.callback_query(MixFlow.waiting_name, F.data == "name:use")
+async def got_name_button(cb: CallbackQuery, state: FSMContext):
+    """/download's 'Use: Artist - Title' button."""
+    await cb.answer()
+    with contextlib.suppress(TelegramBadRequest):
+        await cb.message.edit_reply_markup(reply_markup=None)
+    await set_name(cb.message, state, (await state.get_data())["suggested_name"])
+
+
+@dp.callback_query(F.data == "name:use")
+async def stale_name(cb: CallbackQuery):
+    await cb.answer("This button has expired. Send /download to start again.", show_alert=True)
+
+
+async def set_name(msg, state, name):
     await state.update_data(name=name, formats=[])
     await state.set_state(MixFlow.choosing_formats)
     await msg.answer(f"Name: {name}\nPick the formats you want, then Submit.", reply_markup=formats_keyboard([]))
@@ -321,9 +343,10 @@ async def got_file(msg: Message, state: FSMContext, bot: Bot):
         return await msg.answer("Telegram lets bots download files up to 20 MB only. Send a smaller file or a link.")
     data = await state.get_data()
     path = Path(data["dir"]) / f"{len(data['tracks'])}-{media.file_unique_id}"
+    status = await msg.answer("Downloading...")
     # ponytail: a second audio sent mid-download replaces the pending one; add a "downloading" state if that bites
     await bot.download(media, destination=path, timeout=300)
-    await accept_audio(msg, state, path, getattr(media, "title", None) or getattr(media, "file_name", None))
+    await accept_audio(msg, state, path, meta.hint_from_telegram(media), status)
 
 
 @dp.message(MixFlow.waiting_audio, F.text.regexp(r"^\s*https?://\S+\s*$"))
@@ -331,47 +354,80 @@ async def got_url(msg: Message, state: FSMContext):
     data = await state.get_data()
     status = await msg.answer("Downloading...")
     try:
-        path, title = await asyncio.to_thread(fetch_url, msg.text.strip(), Path(data["dir"]), len(data["tracks"]))
+        path, info = await asyncio.to_thread(fetch_url, msg.text.strip(), Path(data["dir"]), len(data["tracks"]))
     except Exception as e:
         hint = ("\nYouTube is blocking this server. Adding YouTube cookies on the server fixes it "
                 "(README: YouTube blocks)." if "confirm you" in str(e) and "not a bot" in str(e) else "")
         return await edit(status, f"Couldn't download that: {e}{hint}\nSend another file or link.")
-    await status.delete()
-    await accept_audio(msg, state, path, title)
+    await accept_audio(msg, state, path, meta.hint_from_info(info), status)
 
 
-async def accept_audio(msg, state, path, title=None):
+def song_line(info, duration):
+    """'Daft Punk - Around the World (Homework, 1996, electronic / house), length 07:10.' plus where that came from."""
+    details = ", ".join(x for x in (info["album"], info["year"], info["genre"]) if x)
+    found = (f"Info from {', '.join(info['sources'])}." if info["sources"]
+             else "Not found in the music databases, so this is what the link or file says.")
+    return (f"{meta.display(info) or 'unknown song'}{f' ({details})' if details else ''}, length {fmt(duration)}.\n"
+            + found)
+
+
+def file_name_from(info):
+    """'Artist - Title' as a valid file name, or None."""
+    text = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", meta.display(info) or "")
     try:
-        duration = probe_duration(path)
+        return parse_name(" ".join(text.split()).lstrip(".")[:64])
+    except ValueError:
+        return None
+
+
+async def accept_audio(msg, state, path, hint=None, status=None):
+    """Check a downloaded audio, look up what song it is, and add it to the session."""
+    try:
+        duration, error = probe_duration(path), None
+        if not MIN_SEC <= duration <= MAX_SEC:
+            error = f"That audio is {fmt(duration)}. It must be between 00:06 and 10:00. Send another one."
     except (ValueError, KeyError) as e:
+        error = f"{e} Send another file or link."
+    if error:
         path.unlink(missing_ok=True)
-        return await msg.answer(f"{e} Send another file or link.")
-    if not MIN_SEC <= duration <= MAX_SEC:
-        path.unlink(missing_ok=True)
-        return await msg.answer(f"That audio is {fmt(duration)}. It must be between 00:06 and 10:00. Send another one.")
+        if status:
+            await status.delete()
+        return await msg.answer(error)
     data = await state.get_data()
+    n = len(data["tracks"])
+    if status:
+        await edit(status, "Looking up song info...")
+    info = await meta.lookup(hint, duration, Path(data["dir"]) / f"cover-{n}.jpg")
+    if status:
+        await status.delete()
+    line = song_line(info, duration)
     if data.get("analyze"):  # /analyze: whole tracks, report on /done or at the limit
-        tracks = data["tracks"] + [{"path": str(path), "duration": duration,
-                                    "name": title or f"Track {len(data['tracks']) + 1}"}]
+        tracks = data["tracks"] + [{"path": str(path), "duration": duration, "meta": info,
+                                    "name": meta.display(info) or f"Track {n + 1}"}]
         await state.update_data(tracks=tracks)
         if len(tracks) == MAX_ANALYZE:
             return await show_overview(msg, state, tracks)
-        return await msg.answer(f"Got track {len(tracks)}, length {fmt(duration)}. "
+        return await msg.answer(f"Got track {len(tracks)}: {line}\n"
                                 f"Send another (up to {MAX_ANALYZE}), or /done to analyze.")
     if data.get("suggest"):  # /suggest: whole tracks, analyze once there are two
-        tracks = data["tracks"] + [{"path": str(path), "duration": duration}]
+        tracks = data["tracks"] + [{"path": str(path), "duration": duration, "meta": info}]
         await state.update_data(tracks=tracks)
         if len(tracks) == 1:
-            return await msg.answer(f"Got track 1, length {fmt(duration)}. Send the second audio file or link.")
+            return await msg.answer(f"Got track 1: {line}\nSend the second audio file or link.")
         return await show_suggestions(msg, state, tracks)
     if data.get("single"):  # /download: whole track, straight to naming
-        track = {"path": str(path), "duration": duration, "begin": 0, "end": duration, "fade": None}
-        await state.update_data(tracks=[track])
+        track = {"path": str(path), "duration": duration, "begin": 0, "end": duration, "fade": None, "meta": info}
+        suggested = file_name_from(info)
+        await state.update_data(tracks=[track], suggested_name=suggested)
         await state.set_state(MixFlow.waiting_name)
-        return await msg.answer(f"Got it, length {fmt(duration)}.\nSend a name for the file, without extension.")
-    await state.update_data(pending={"path": str(path), "duration": duration})
+        button = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"Use: {suggested}",
+                                                                             callback_data="name:use")]])
+        return await msg.answer(f"Got it: {line}\nSend a name for the file, without extension"
+                                + (", or tap the button." if suggested else "."),
+                                reply_markup=button if suggested else None)
+    await state.update_data(pending={"path": str(path), "duration": duration, "meta": info})
     await state.set_state(MixFlow.waiting_period)
-    await msg.answer(f"Got it, length {fmt(duration)}.\n{PERIOD_HELP}")
+    await msg.answer(f"Got it: {line}\n{PERIOD_HELP}")
 
 
 async def show_overview(msg, state, tracks):
@@ -414,8 +470,10 @@ async def show_suggestions(msg, state, tracks):
     lines = [f"{i}. {s['score']}/100   Track 1: {s['a']}   |   Track 2: {s['b']}\n{s['why']}"
              for i, s in enumerate(found, 1)]
     buttons = [InlineKeyboardButton(text=str(i), callback_data=f"sug:{i - 1}") for i in range(1, len(found) + 1)]
+    names = "".join(f"Track {i}: {meta.display(t['meta'])}\n" for i, t in enumerate(tracks, 1)
+                    if meta.display(t.get("meta") or {}))
     await status.delete()
-    await msg.answer("Ways to mix these two, best first. Tap a number to mix it:\n\n" + "\n\n".join(lines),
+    await msg.answer(names + "Ways to mix these two, best first. Tap a number to mix it:\n\n" + "\n\n".join(lines),
                      reply_markup=InlineKeyboardMarkup(inline_keyboard=[buttons]))
 
 
@@ -456,6 +514,23 @@ async def got_period(msg: Message, state: FSMContext):
                      "Send the next audio or link, or /done to render the mix.")
 
 
+def file_tags(tracks, name):
+    """Tags and cover for the output. One track: that song's info. A mix: its name, the artists, and a tracklist."""
+    infos = [t.get("meta") or {} for t in tracks]
+    if len(infos) == 1:
+        info = infos[0]
+        tags = {"title": info.get("title") or name, "artist": info.get("artist"), "album": info.get("album"),
+                "date": info.get("year"), "genre": info.get("genre")}
+        cover = info.get("cover")
+    else:
+        tracklist = [f"{i}. {meta.display(info) or 'unknown song'}" + (f" ({info['year']})" if info.get("year") else "")
+                     for i, info in enumerate(infos, 1)]
+        tags = {"title": name, "artist": ", ".join(dict.fromkeys(i["artist"] for i in infos if i.get("artist"))),
+                "comment": "\n".join(tracklist)}
+        cover = None
+    return {k: v for k, v in tags.items() if v}, cover
+
+
 async def finish(msg, state, bot):
     """Render the session's mix once, encode it to each chosen format and send the files.
     If anything wasn't delivered, the session is kept and the picker comes back without the too-big formats."""
@@ -467,6 +542,14 @@ async def finish(msg, state, bot):
     segments = [(t["path"], t["begin"], t["end"],
                  t["fade"] or default_fade(lens[i], lens[i + 1] if i + 1 < len(lens) else None))
                 for i, t in enumerate(tracks)]
+    tags, cover = file_tags(tracks, name)
+    thumb = None
+    if cover:  # Telegram's player wants a JPEG of at most 320x320
+        thumb = Path(data["dir"]) / "thumb.jpg"
+        try:
+            await asyncio.to_thread(meta.jpeg, cover, thumb, 320)
+        except subprocess.CalledProcessError:
+            thumb = None
 
     status = await msg.answer("Waiting for another mix to finish..." if render_lock.locked() else "Starting...")
     loop = asyncio.get_running_loop()
@@ -478,18 +561,19 @@ async def finish(msg, state, bot):
             for ext in formats:
                 out = Path(data["dir"]) / f"mix.{ext}"
                 await edit(status, f"Encoding {ext}...")
-                await asyncio.to_thread(mixer.encode, mix, out)
+                await asyncio.to_thread(mixer.encode, mix, out, tags, cover)
                 size = out.stat().st_size
                 if size > TG_UPLOAD_LIMIT:
                     too_big[ext] = size
                     continue
                 await edit(status, f"Sending {ext}...")
                 file = FSInputFile(out, filename=f"{name}.{ext}")
+                thumbnail = FSInputFile(thumb) if thumb else None
                 if ext in PLAYABLE:
-                    await bot.send_audio(msg.chat.id, file, title=name, duration=int(len(mix) / mixer.SR),
-                                         request_timeout=600)
+                    await bot.send_audio(msg.chat.id, file, title=tags["title"], performer=tags.get("artist"),
+                                         thumbnail=thumbnail, duration=int(len(mix) / mixer.SR), request_timeout=600)
                 else:
-                    await bot.send_document(msg.chat.id, file, request_timeout=600)
+                    await bot.send_document(msg.chat.id, file, thumbnail=thumbnail, request_timeout=600)
                 out.unlink()  # sent, so drop it now rather than holding every format until the end
     except Exception as e:
         logging.exception("mix failed")

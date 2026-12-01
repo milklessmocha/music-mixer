@@ -1,5 +1,6 @@
 """Self-check: python test_mixer.py"""
 import asyncio
+import json
 import subprocess
 import tempfile
 from pathlib import Path
@@ -10,9 +11,12 @@ from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
 
 import bot
+import meta
 import mixer
 import suggest
 from bot import default_fade, formats_keyboard, parse_name, parse_period, probe_duration
+
+meta.SOURCES = {}  # no network in tests; the song info cases below install fakes
 
 
 def rejects(text, duration=200):
@@ -213,6 +217,116 @@ async def download_flow():
 
 
 asyncio.run(download_flow())
+
+# song info: what a link says, strict matching, merging, and where it ends up
+h = meta.hint_from_info({"title": "Daft Punk - Around The World (Official Music Video Remastered)", "uploader": "Daft Punk"})
+assert (h["artist"], h["title"]) == ("Daft Punk", "Around The World"), h
+h2 = meta.hint_from_info({"title": "Around the World", "uploader": "Daft Punk - Topic"})
+assert (h2["artist"], h2["title"]) == ("Daft Punk", "Around the World"), h2
+h3 = meta.hint_from_info({"title": "Daft Punk - Get Lucky (Official Audio) ft. Pharrell Williams", "uploader": "x"})
+assert (h3["artist"], h3["title"]) == ("Daft Punk", "Get Lucky") and "pharrell" in h3["haystack"], h3
+tg = meta.hint_from_telegram(type("Doc", (), {"file_name": "01. Daft Punk - Around the World.mp3"})())
+assert (tg["artist"], tg["title"]) == ("Daft Punk", "Around the World"), tg
+assert meta.hint_from_telegram(type("Voice", (), {})()) is None
+
+song_ok = {"title": "Around the World", "artists": ["Daft Punk"], "duration": 243}
+assert meta.matches(song_ok, h, 242) and meta.matches(song_ok, h2, 242)
+assert meta.matches({**song_ok, "title": "Around the World (Radio Edit)"}, h, 242)  # a cut of the same recording
+assert not meta.matches({**song_ok, "artists": ["Christian Prommer's Drumlesson"]}, h, 242)  # tribute album
+assert not meta.matches({**song_ok, "duration": 430}, h, 242)  # album version vs video edit
+assert not meta.matches({**song_ok, "title": "Around the World (Get Groovy Mix)"}, h, 242)  # a remix
+assert not meta.matches({**song_ok, "duration": None}, h, 242)
+assert meta.norm("Beyoncé & JAY-Z") == "beyonce jay z" and meta.norm("Мумий Тролль!") == meta.norm("МУМИЙ  тролль")
+assert meta.norm("Мумий Тролль")  # non-Latin scripts are kept, not dropped
+
+found = {"MusicBrainz": {"title": "Around the World", "artist": "Daft Punk", "album": "Homework", "year": "1996",
+                         "genres": ["electronic", "house", "french house", "techno"]},
+         "Deezer": {"title": "Around The World (Radio Edit)", "artist": "Daft Punk", "album": "Singles", "year": "2010",
+                    "genres": ["Dance"], "cover": "https://cover"}}
+merged = meta.merge(found, h)
+assert merged == {"title": "Around the World", "artist": "Daft Punk", "album": "Homework", "year": "1996",
+                  "genre": "electronic / house / french house", "cover_url": "https://cover",
+                  "sources": ["MusicBrainz", "Deezer"]}, merged
+assert meta.merge({}, h)["title"] == "Around The World" and meta.merge({}, h)["sources"] == []
+assert meta.merge({}, None)["sources"] == [] and meta.display(meta.merge({}, None)) is None
+
+
+async def fake_deezer(session, hint, duration):
+    return {"title": "Around the World", "artist": "Daft Punk", "year": 1997, "genres": ["Dance"]}
+
+
+async def broken(session, hint, duration):
+    raise RuntimeError("down")
+
+
+async def lookups():
+    meta.SOURCES = {"MusicBrainz": broken, "Deezer": fake_deezer}  # a failing source adds nothing, fails nothing
+    try:
+        info = await meta.lookup(h, 242, "/nonexistent/cover.jpg")
+    finally:
+        meta.SOURCES = {}
+    assert (info["year"], info["genre"], info["sources"], info["cover"]) == ("1997", "Dance", ["Deezer"], None), info
+    return info
+
+
+info = asyncio.run(lookups())
+assert bot.song_line(info, 242).startswith("Daft Punk - Around the World (1997, Dance), length 04:02.\nInfo from Deezer")
+assert bot.file_name_from(info) == "Daft Punk - Around the World"
+assert bot.file_name_from({"artist": "AC/DC", "title": "T.N.T.", "album": None}) == "AC DC - T.N.T."
+assert bot.file_name_from({"artist": None, "title": None}) is None
+
+# tags: one track carries its song's info and cover; a mix gets its name, the artists and a tracklist
+one, cover = bot.file_tags([{"meta": {**info, "cover": "c.jpg"}}], "my file")
+assert one == {"title": "Around the World", "artist": "Daft Punk", "date": "1997", "genre": "Dance"} and cover == "c.jpg"
+mix_tags, cover = bot.file_tags([{"meta": info}, {"meta": {"artist": "Justice", "title": "D.A.N.C.E."}}, {}], "set")
+assert mix_tags == {"title": "set", "artist": "Daft Punk, Justice", "comment":
+                    "1. Daft Punk - Around the World (1997)\n2. Justice - D.A.N.C.E.\n3. unknown song"} and cover is None
+with tempfile.TemporaryDirectory() as d:
+    d = Path(d)
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=600x400", "-frames:v", "1",
+                    str(d / "big.png")], check=True)
+    meta.jpeg(d / "big.png", d / "cover.jpg", 320)  # what Telegram gets as the player thumbnail
+    size = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0",
+                           str(d / "cover.jpg")], capture_output=True, text=True).stdout.strip()
+    assert size == "320,213", size
+    tone = np.zeros((mixer.SR * 2, 2), np.float32)
+    for ext in mixer.FORMATS:
+        mixer.encode(tone, d / f"t.{ext}", {"title": "Around the World", "artist": "Daft Punk", "genre": "Dance"},
+                     d / "cover.jpg")
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags:stream=codec_type",
+                                "-of", "json", str(d / f"t.{ext}")], capture_output=True, text=True).stdout
+        tags = {k.lower(): v for k, v in json.loads(probe)["format"].get("tags", {}).items()}
+        streams = [s["codec_type"] for s in json.loads(probe)["streams"]]
+        if ext != "ogg":  # opus keeps its tags on the stream, checked below
+            assert tags.get("title") == "Around the World" and tags.get("artist") == "Daft Punk", (ext, tags)
+        assert ("video" in streams) == (ext in mixer.COVER_FORMATS), (ext, streams)
+    opus = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream_tags=title", "-of", "csv=p=0",
+                           str(d / "t.ogg")], capture_output=True, text=True).stdout.strip()
+    assert opus == "Around the World", opus
+
+
+# /download offers 'Artist - Title' as the file name; tapping it moves on to the formats
+async def download_name_button():
+    with tempfile.TemporaryDirectory() as d:
+        click_track(Path(d) / "a.wav", 120)
+        state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=1, user_id=1))
+        await state.set_data({"dir": d, "tracks": [], "pending": None, "single": True})
+        chat = FakeChat()
+        chat.edit_reply_markup = lambda **_: asyncio.sleep(0)
+
+        async def fake(session, hint, duration):
+            return {"title": "Song", "artist": "Band", "genres": []}
+
+        meta.SOURCES = {"Deezer": fake}
+        try:
+            await bot.accept_audio(chat, state, Path(d) / "a.wav", meta.hint("Band - Song (Official Video)"))
+        finally:
+            meta.SOURCES = {}
+        assert chat.markups[-1].inline_keyboard[0][0].text == "Use: Band - Song", chat.markups[-1]
+        await bot.got_name_button(FakeCallback("name:use", chat), state)
+        data = await state.get_data()
+        assert data["name"] == "Band - Song" and data["tracks"][0]["meta"]["artist"] == "Band"
+        assert await state.get_state() == bot.MixFlow.choosing_formats
 # /suggest: keys, ranking on songs with a known structure, valid copy-paste output, bot flow
 def tones(*freqs):
     chroma = np.zeros(12)
@@ -292,6 +406,7 @@ async def suggest_flow():
 
 
 asyncio.run(suggest_flow())
+asyncio.run(download_name_button())
 # /analyze: report per track and the best order; a quiet outro into a matching quiet intro goes first
 async def analyze_flow():
     with tempfile.TemporaryDirectory() as d:
@@ -311,7 +426,7 @@ async def analyze_flow():
         chat = FakeChat()
         chat.delete = lambda: asyncio.sleep(0)
         for n in names:
-            await bot.accept_audio(chat, state, d / f"{n}.wav", f"song {n}")
+            await bot.accept_audio(chat, state, d / f"{n}.wav", meta.hint(f"song {n}"))
         assert "/done" in chat.texts[-1] and len((await state.get_data())["tracks"]) == 3
         await bot.cmd_done(chat, state)
         report = chat.texts[-1]
@@ -358,6 +473,7 @@ asyncio.run(deck_press())
 # links: yt-dlp gets a copy of the cookies file when there is one, and nothing when there isn't
 class FakeYDL:
     seen = []
+    info = {"title": "t", "duration": 60}
 
     def __init__(self, opts):
         FakeYDL.seen.append(opts)
@@ -370,7 +486,7 @@ class FakeYDL:
         pass
 
     def extract_info(self, url, download):
-        return {"title": "t", "duration": 60}
+        return dict(FakeYDL.info)
 
     def process_ie_result(self, info, download):
         Path(self.opts["outtmpl"].replace("%(ext)s", "m4a")).write_bytes(b"x")
@@ -380,7 +496,7 @@ with tempfile.TemporaryDirectory() as d:
     d, real = Path(d), bot.yt_dlp.YoutubeDL
     bot.yt_dlp.YoutubeDL, bot.COOKIES = FakeYDL, d / "youtube.txt"
     try:
-        assert bot.fetch_url("https://x", d, 0)[1] == "t" and "cookiefile" not in FakeYDL.seen[-1]
+        assert bot.fetch_url("https://x", d, 0)[1]["title"] == "t" and "cookiefile" not in FakeYDL.seen[-1]
         bot.COOKIES.write_text("# Netscape HTTP Cookie File\n")
         bot.fetch_url("https://x", d, 1)
         copy = Path(FakeYDL.seen[-1]["cookiefile"])
@@ -389,6 +505,13 @@ with tempfile.TemporaryDirectory() as d:
         bot.POT_PROVIDER = "http://pot-provider:4416"
         bot.fetch_url("https://x", d, 2)
         assert FakeYDL.seen[-1]["extractor_args"] == {"youtubepot-bgutilhttp": {"base_url": ["http://pot-provider:4416"]}}
+        # a SoundCloud 30 s preview is refused before anything is downloaded
+        FakeYDL.info = {"title": "t", "duration": 30.0, "format_id": "http_mp3_1_0_preview"}
+        try:
+            bot.fetch_url("https://x", d, 3)
+            raise AssertionError("preview accepted")
+        except ValueError as e:
+            assert "preview" in str(e) and not list(d.glob("3-url.*"))
     finally:
         bot.yt_dlp.YoutubeDL = real
 

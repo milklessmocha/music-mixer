@@ -19,6 +19,7 @@ FORMATS = {
     "flac": ["-c:a", "flac"],
     "wav": ["-c:a", "pcm_s16le"],
 }
+COVER_FORMATS = {"mp3", "m4a", "flac"}  # ffmpeg can't reliably embed a picture in ogg/opus or wav
 
 
 def decode(path, start, end, sr=SR, channels=2, tempo=1.0):
@@ -173,7 +174,15 @@ def render(segments, progress=print):
     return mix
 
 
-def encode(mix, out_path):
-    """Write mix to out_path, codec picked by its extension (a FORMATS key)."""
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ac", "2", "-ar", str(SR), "-i", "-",
-                    *FORMATS[out_path.suffix[1:]], str(out_path)], input=mix.astype("<f4").tobytes(), check=True)
+def encode(mix, out_path, tags=None, cover=None):
+    """Write mix to out_path, codec picked by its extension (a FORMATS key).
+    tags: {title, artist, album, date, genre, comment}. cover: a JPEG, embedded where the format takes one."""
+    ext = out_path.suffix[1:]
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ac", "2", "-ar", str(SR), "-i", "-"]
+    if cover and ext in COVER_FORMATS:
+        cmd += ["-i", str(cover), "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
+    for key, value in (tags or {}).items():
+        cmd += ["-metadata", f"{key}={value}"]
+    if ext == "mp3":
+        cmd += ["-id3v2_version", "3"]  # the ID3 version most players read
+    subprocess.run([*cmd, *FORMATS[ext], str(out_path)], input=mix.astype("<f4").tobytes(), check=True)

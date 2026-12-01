@@ -92,6 +92,25 @@ set -a && source .env && set +a && .venv/bin/python bot.py
 
 The mix and all downloaded files are deleted once the mix is sent.
 
+## Song info (`meta.py`)
+
+The audio comes from the link or file you send. What song it is gets looked up separately, so a YouTube video, which usually carries only a title and a channel name, still ends up with artist, album, year, genre and cover.
+
+- What the link says is the starting point: yt-dlp's `track`/`artists` when the site has them (SoundCloud, YouTube Music), otherwise the title split at " - " with "(Official Video)" and similar removed, and the channel as the artist when the title has none. For a sent file: its title and performer tags, else its file name.
+- MusicBrainz, Deezer and a SoundCloud search are asked at the same time. A result counts only on a strict match: its title and one of its artists appear in what the link says, its length is within 3 s (2% for tracks over 2:30) of the downloaded audio, and a remix, live or other version only matches a link that says so too. A tribute cover with the same title, the album version of a video edit, or a remix of the right length are all rejected.
+- Matching results are merged per field: title, artist, year and genre from MusicBrainz first (year is the original release, not a reissue), then Deezer, then SoundCloud. Album from MusicBrainz, then Deezer. Cover from Deezer, then SoundCloud, then the link's thumbnail. If nothing matches, the link's own title, channel and thumbnail are used and the reply says so.
+- A source that is down or slow (MusicBrainz often answers "busy" and is retried) adds nothing and never stops the flow. A lookup takes a few seconds per track.
+
+Where it shows up:
+
+- The reply to every track, e.g. `Got it: Daft Punk - Around the World (Homework, 1996, electronic / house / electro house), length 07:09. Info from MusicBrainz.`
+- `/analyze` and `/suggest` name the tracks.
+- `/download` offers `Artist - Title` as the file name with one tap.
+- File tags: one track (e.g. `/download`) gets its title, artist, album, year, genre and cover. A mix of several tracks gets its name as title, the artists, and the tracklist in the comment. Covers are embedded in mp3, m4a and flac; ogg and wav get text tags only.
+- Telegram's player shows the artist and the cover for mp3 and m4a.
+
+Lookups send the artist and title (never the audio) to musicbrainz.org, api.deezer.com and SoundCloud. Deezer's catalog differs by country, so what it finds depends on where the bot runs.
+
 ## How a transition works (`mixer.py`)
 
 - Tempo and a beat grid are measured on 15 s of each track around the transition: the outgoing track at `end - fade`, the incoming one at `beginning + fade`.
