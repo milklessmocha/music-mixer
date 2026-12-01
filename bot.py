@@ -19,8 +19,9 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, or_f
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
-                           KeyboardButtonRequestUsers, Message, ReplyKeyboardMarkup)
+from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery, FSInputFile, InlineKeyboardButton,
+                           InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestUsers, Message,
+                           ReplyKeyboardMarkup)
 
 import meta
 import mixer
@@ -235,8 +236,36 @@ dp.message.outer_middleware(session_timer)
 dp.callback_query.outer_middleware(session_timer)
 
 
+# the "/" menu: everyone gets USER_COMMANDS, each admin's own chat gets ADMIN_COMMANDS on top
+USER_COMMANDS = [BotCommand(command=c, description=d) for c, d in [
+    ("mix", "Mix several tracks into one"), ("download", "Download one whole track"),
+    ("suggest", "Best ways to mix two tracks"), ("analyze", "Tempo, key and best order for up to 8 tracks"),
+    ("done", "Finish adding tracks"), ("cancel", "Drop the current session"), ("help", "How to use the bot")]]
+ADMIN_COMMANDS = USER_COMMANDS + [BotCommand(command=c, description=d) for c, d in [
+    ("adduser", "Add a user: /adduser <id> [admin|user], or alone to pick"),
+    ("removeuser", "Remove a user: /removeuser <id>"), ("users", "List users")]]
+
+
+async def sync_menu(bot, user_id):
+    """Give one chat the menu for its role: admins get the admin commands, everyone else the default list."""
+    scope = BotCommandScopeChat(chat_id=user_id)
+    with contextlib.suppress(TelegramAPIError):  # "chat not found" until they have opened the bot; /start retries
+        if users.role(user_id) == "admin":
+            await bot.set_my_commands(ADMIN_COMMANDS, scope=scope)
+        else:
+            await bot.delete_my_commands(scope=scope)
+
+
+async def setup_menus(bot):
+    """At start: the default menu for everyone (replaces any list set in @BotFather), then each admin's."""
+    await bot.set_my_commands(USER_COMMANDS)
+    for user_id in [users.owner] + [r["id"] for r in users.all_users() if r["role"] == "admin"]:
+        await sync_menu(bot, user_id)
+
+
 @dp.message(Command("start", "help"))
-async def cmd_start(msg: Message):
+async def cmd_start(msg: Message, bot: Bot):
+    await sync_menu(bot, msg.from_user.id)
     await msg.answer("Send /mix to start a mix. Then send audios or links one by one (6 s to 10 min each), "
                      "give each a time period, and send /done to render.\n"
                      "Send /download to get one whole track from a link in the format you pick.\n"
@@ -295,6 +324,7 @@ async def add_user(msg, bot, user_id, role, name):
         before = users.add(user_id, role, name, msg.from_user.id)
     except ValueError as e:
         return str(e)
+    await sync_menu(bot, user_id)
     who = f"{name} ({user_id})" if name else str(user_id)
     if before is not None:
         return f"{who} was {before}, now {role}."
@@ -354,6 +384,7 @@ async def cmd_removeuser(msg: Message, command: CommandObject, bot: Bot):
     if task := timers.pop((user_id, user_id), None):  # their private chat with the bot
         task.cancel()
     await drop_session(dp.fsm.get_context(bot, chat_id=user_id, user_id=user_id))
+    await sync_menu(bot, user_id)  # a removed admin loses the admin commands from their menu
     await msg.answer(f"Removed {user_id}. Their open session, if any, was dropped.")
 
 
@@ -750,7 +781,9 @@ async def main():
     if not owner.isdigit():
         raise SystemExit("OWNER_ID is not set: put your Telegram id in .env (see .env.example).")
     users.init(os.environ.get("USERS_DB", "/data/users.db"), int(owner))
-    await dp.start_polling(Bot(os.environ["BOT_TOKEN"]))
+    tg = Bot(os.environ["BOT_TOKEN"])
+    await setup_menus(tg)
+    await dp.start_polling(tg)
 
 
 if __name__ == "__main__":

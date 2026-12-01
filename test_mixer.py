@@ -544,7 +544,7 @@ async def user_admin():
     from aiogram import Bot
     from aiogram.client.session.base import BaseSession
     from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-    from aiogram.methods import GetChat, SendMessage
+    from aiogram.methods import DeleteMyCommands, GetChat, SendMessage, SetMyCommands
     from aiogram.types import Chat, Message, SharedUser, Update, User, UsersShared
 
     sent = []
@@ -576,13 +576,26 @@ async def user_admin():
 
     state42 = bot.dp.fsm.get_context(tg, chat_id=42, user_id=42)
     assert await say(42, "/mix") == [] and await state42.get_state() is None  # a stranger gets nothing
+    def last_menu(chat_id):
+        """The latest "/" menu change for one chat: the commands set, or 'default' after a delete."""
+        for m in reversed(sent):
+            if isinstance(m, (SetMyCommands, DeleteMyCommands)) and getattr(m.scope, "chat_id", None) == chat_id:
+                return [c.command for c in m.commands] if isinstance(m, SetMyCommands) else "default"
+
+    await bot.setup_menus(tg)  # at start: the default list for everyone, the admin list in the owner's chat
+    default = next(m for m in sent if isinstance(m, SetMyCommands) and m.scope is None)
+    assert "adduser" not in [c.command for c in default.commands] and "mix" in [c.command for c in default.commands]
+    assert last_menu(7)[-3:] == ["adduser", "removeuser", "users"] and "mix" in last_menu(7)
+
     reply = await say(7, "/adduser 42")
+    assert last_menu(42) == "default"
     assert users.role(42) == "user" and "Added 42 as user" in reply[0].text and "haven't opened" in reply[0].text
     await say(42, "/mix")
     assert await state42.get_state() == bot.MixFlow.waiting_audio
     assert [m.text for m in await say(42, "/adduser 43")] == ["Only admins can manage users."]
     assert users.role(43) is None
     assert (await say(7, "/adduser 42 admin"))[0].text == "42 was user, now admin."
+    assert "adduser" in last_menu(42)  # a new admin's menu shows the admin commands right away
     assert (await say(7, "/adduser 42 boss"))[0].text.startswith("Use /adduser")
     assert (await say(7, "/adduser 7"))[0].text == "That's the owner, who is always an admin."
 
@@ -599,6 +612,7 @@ async def user_admin():
     assert "Admin:" in (await say(7, "/help"))[0].text and "Admin:" not in (await say(50, "/help"))[0].text
 
     assert (await say(7, "/removeuser 42"))[0].text.startswith("Removed 42")
+    assert last_menu(42) == "default"  # and loses them when removed
     assert users.role(42) is None and await state42.get_state() is None  # their /mix session is gone
     assert await say(42, "/mix") == []
     assert (await say(7, "/removeuser 7"))[0].text == "The owner can't be removed."

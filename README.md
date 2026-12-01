@@ -86,6 +86,8 @@ Admin commands, in a chat with the bot:
 | `/removeuser 123456789` | Removes them and drops their open session. |
 | `/users` | Lists everyone with role, who added them and when. |
 
+The bot sets its own "/" command menu on start, which replaces any list set in @BotFather: everyone sees the normal commands, and admins also see the three admin ones in their own chat. Making someone admin or removing them updates their menu right away. Someone who hasn't opened the bot yet gets their admin menu when they first send `/start`.
+
 New users get a "you now have access" message if they have opened the bot before; Telegram doesn't let bots message anyone who hasn't, so the reply tells you to ask them to open it and send `/start`. Changes apply on the next message, no restart needed.
 
 On the first start with an empty database, ids still in an old `ALLOWED_USERS` line are added as users, so moving from the env var keeps everyone's access. After that `ALLOWED_USERS` is ignored and can be deleted from `.env`.
