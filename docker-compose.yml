@@ -16,9 +16,11 @@ services:
     depends_on:
       - pot-provider
 
-    # Downloads and the rendered mix live in the container's /tmp and are deleted
-    # after each mix. The only mount is optional YouTube cookies (cookies/youtube.txt).
+    # Downloads and the rendered mix live in the container's /tmp and are deleted after each mix.
+    # /data keeps the users database (users.db) in a named volume, created owned by the bot's user, so it needs
+    # no folder setup on the host. cookies/ holds optional YouTube cookies (youtube.txt).
     volumes:
+      - users:/data
       - ./cookies:/cookies:ro
     # The bot talks to Telegram over long polling: no ports to publish.
 
@@ -44,3 +46,7 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+# The users database (see README: Users). Survives rebuilds; `docker compose down -v` deletes it.
+volumes:
+  users:

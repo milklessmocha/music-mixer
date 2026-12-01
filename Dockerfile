@@ -23,9 +23,10 @@ RUN pip install -r /tmp/requirements.txt
 ARG YTDLP_REFRESH=0
 RUN echo "yt-dlp refresh: $YTDLP_REFRESH" && pip install -U "yt-dlp[default]" bgutil-ytdlp-pot-provider
 
-RUN useradd --create-home --uid 1000 app
+RUN useradd --create-home --uid 1000 app \
+ && mkdir /data && chown app:app /data  # a new named volume copies this ownership, so the bot can write users.db
 WORKDIR /app
-COPY --chown=app:app mixer.py suggest.py meta.py bot.py ./
+COPY --chown=app:app mixer.py suggest.py meta.py users.py bot.py ./
 
 USER app
 STOPSIGNAL SIGTERM

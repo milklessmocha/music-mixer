@@ -7,8 +7,8 @@ set -euo pipefail
 dir="$(cd "$(dirname "$0")/.." && pwd)"
 user="$(id -un)"
 
-grep -qE '^BOT_TOKEN=.+' "$dir/.env" 2>/dev/null && grep -qE '^ALLOWED_USERS=[0-9]' "$dir/.env" || {
-    echo "Create $dir/.env first (see .env.example) with BOT_TOKEN and ALLOWED_USERS filled in."
+grep -qE '^BOT_TOKEN=.+' "$dir/.env" 2>/dev/null && grep -qE '^OWNER_ID=[0-9]' "$dir/.env" || {
+    echo "Create $dir/.env first (see .env.example) with BOT_TOKEN and OWNER_ID filled in."
     exit 1
 }
 

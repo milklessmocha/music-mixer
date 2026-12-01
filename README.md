@@ -14,7 +14,7 @@ nano .env
 ./deploy/install.sh
 ```
 
-In `.env`, set `BOT_TOKEN` (from @BotFather) and `ALLOWED_USERS` (your id, from @userinfobot). `./deploy/install.sh` installs Docker if it is missing, starts the bot in Docker, and sets up a timer that pulls `main` and rebuilds within 5 minutes of every push. Running it again is safe.
+In `.env`, set `BOT_TOKEN` (from @BotFather) and `OWNER_ID` (your id, from @userinfobot). `./deploy/install.sh` installs Docker if it is missing, starts the bot in Docker, and sets up a timer that pulls `main` and rebuilds within 5 minutes of every push. Running it again is safe.
 
 | What | Command on the Pi |
 | --- | --- |
@@ -49,10 +49,10 @@ Copy `.env.example` to `.env` next to `docker-compose.yml` and fill it in:
 
 ```
 BOT_TOKEN=123456789:AAH...
-ALLOWED_USERS=11111111,22222222
+OWNER_ID=11111111
 ```
 
-`ALLOWED_USERS` is required: the bot downloads any link it is sent, so only listed Telegram user ids can use it.
+`OWNER_ID` is required: it's your Telegram id, and you add everyone else from Telegram (see Users). The bot downloads any link it is sent, so it ignores anyone who isn't added.
 
 Run it (restarts on crash and on boot):
 
@@ -67,8 +67,30 @@ Local run without Docker (needs ffmpeg):
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-set -a && source .env && set +a && .venv/bin/python bot.py
+mkdir -p data && set -a && source .env && set +a && USERS_DB=data/users.db .venv/bin/python bot.py
 ```
+
+## Users
+
+The owner (`OWNER_ID`) is always an admin and can't be removed. Everyone else is stored in `/data/users.db` (SQLite, in the `users` Docker volume) with a role:
+
+- **user**: can use `/mix`, `/download`, `/suggest`, `/analyze`.
+- **admin**: the same, plus managing users.
+
+Admin commands, in a chat with the bot:
+
+| Command | What it does |
+| --- | --- |
+| `/adduser 123456789` | Adds that Telegram id as a user. `/adduser 123456789 admin` adds an admin; on an existing user it changes the role. |
+| `/adduser` | Shows Telegram's "Choose people to add" button: pick up to 10 people from your chats and they're added as users, no ids needed. |
+| `/removeuser 123456789` | Removes them and drops their open session. |
+| `/users` | Lists everyone with role, who added them and when. |
+
+New users get a "you now have access" message if they have opened the bot before; Telegram doesn't let bots message anyone who hasn't, so the reply tells you to ask them to open it and send `/start`. Changes apply on the next message, no restart needed.
+
+On the first start with an empty database, ids still in an old `ALLOWED_USERS` line are added as users, so moving from the env var keeps everyone's access. After that `ALLOWED_USERS` is ignored and can be deleted from `.env`.
+
+The volume survives rebuilds and deploys; only `docker compose down -v` deletes it. To back up the users, run `docker cp music-mixer:/data/users.db .` inside the repo on the Pi.
 
 ## Usage
 

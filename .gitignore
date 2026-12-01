@@ -3,3 +3,4 @@ __pycache__/
 .env
 cookies/
 .last-build
+data/

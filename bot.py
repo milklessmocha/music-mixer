@@ -15,16 +15,17 @@ from pathlib import Path
 
 import yt_dlp
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, or_f
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command, CommandObject, or_f
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
-                           Message, ReplyKeyboardMarkup)
+                           KeyboardButtonRequestUsers, Message, ReplyKeyboardMarkup)
 
 import meta
 import mixer
 import suggest
+import users
 
 MIN_SEC, MAX_SEC = 6, 600
 MIN_FADE = 3
@@ -64,7 +65,28 @@ DECK = ReplyKeyboardMarkup(is_persistent=True, resize_keyboard=True, keyboard=[
     [deck_button("/done", "success"), deck_button("/cancel", "danger")],
 ])
 
+BACK = "Back to commands"
+# /adduser without an id: Telegram's own picker sends back the chosen people's ids and names
+PICK_USERS = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True, keyboard=[
+    [KeyboardButton(text="Choose people to add", request_users=KeyboardButtonRequestUsers(
+        request_id=1, user_is_bot=False, max_quantity=10, request_name=True, request_username=True))],
+    [KeyboardButton(text=BACK)],
+])
+
+
+# filters are async on purpose: aiogram runs sync filters in a worker thread, and the sqlite connection stays on one
+async def allowed(event):
+    """Only stored users and the owner get through. URLs make the Pi fetch things, so strangers are ignored."""
+    return event.from_user is not None and users.role(event.from_user.id) is not None
+
+
+async def is_admin(msg):
+    return users.role(msg.from_user.id) == "admin"
+
+
 dp = Dispatcher()
+dp.message.filter(allowed)
+dp.callback_query.filter(allowed)
 render_lock = asyncio.Lock()  # ponytail: one render at a time keeps the Pi responsive; a real queue if users pile up
 timers = {}  # (chat id, user id) -> task that drops the session after SESSION_TIMEOUT idle seconds
 
@@ -220,7 +242,10 @@ async def cmd_start(msg: Message):
                      "Send /download to get one whole track from a link in the format you pick.\n"
                      "Send /suggest with two tracks to get a ranked list of ways to mix them.\n"
                      "Send /analyze with up to 8 tracks to see their tempo and key and the best order to mix them.\n"
-                     "/cancel drops the session.", reply_markup=DECK)
+                     "/cancel drops the session."
+                     + ("\n\nAdmin: /adduser <telegram id> [admin|user] adds someone (or /adduser alone to pick "
+                        "from your chats), /removeuser <telegram id> removes them, /users lists everyone."
+                        if await is_admin(msg) else ""), reply_markup=DECK)
 
 
 @dp.message(cmd("mix"))
@@ -261,6 +286,91 @@ async def cmd_analyze(msg: Message, state: FSMContext):
 async def cmd_cancel(msg: Message, state: FSMContext):
     await drop_session(state)
     await msg.answer("Cancelled. Send /mix to start again.", reply_markup=DECK)
+
+
+# user management: admins only, works at any step without touching the admin's own session
+async def add_user(msg, bot, user_id, role, name):
+    """Add or update one user and say what happened. New users get a hello if they have messaged the bot before."""
+    try:
+        before = users.add(user_id, role, name, msg.from_user.id)
+    except ValueError as e:
+        return str(e)
+    who = f"{name} ({user_id})" if name else str(user_id)
+    if before is not None:
+        return f"{who} was {before}, now {role}."
+    try:
+        await bot.send_message(user_id, "You now have access to this bot. Send /mix to start.", reply_markup=DECK)
+        return f"Added {who} as {role}. They got a message saying so."
+    except TelegramAPIError:  # Telegram lets bots message only people who have started them
+        return f"Added {who} as {role}. They haven't opened this bot yet: tell them to open it and send /start."
+
+
+async def chat_name(bot, user_id):
+    """Display name of someone who has messaged the bot before, else None."""
+    try:
+        chat = await bot.get_chat(user_id)
+    except TelegramAPIError:
+        return None
+    return " ".join(x for x in (chat.first_name, chat.last_name) if x) or chat.username
+
+
+@dp.message(Command("adduser"), is_admin)
+async def cmd_adduser(msg: Message, command: CommandObject, bot: Bot):
+    args = (command.args or "").split()
+    if not args:
+        return await msg.answer("Tap the button and pick who to add (as users), or send "
+                                "/adduser <telegram id> [admin|user].", reply_markup=PICK_USERS)
+    if not args[0].isdigit() or len(args) > 2 or (len(args) == 2 and args[1].lower() not in users.ROLES):
+        return await msg.answer("Use /adduser <telegram id> [admin|user], e.g. /adduser 123456789 admin")
+    user_id, role = int(args[0]), args[1].lower() if len(args) == 2 else "user"
+    await msg.answer(await add_user(msg, bot, user_id, role, await chat_name(bot, user_id)))
+
+
+@dp.message(F.users_shared, is_admin)
+async def got_users_shared(msg: Message, bot: Bot):
+    lines = [await add_user(msg, bot, u.user_id, "user",
+                            " ".join(x for x in (u.first_name, u.last_name) if x) or u.username)
+             for u in msg.users_shared.users]
+    await msg.answer("\n".join(lines), reply_markup=DECK)
+
+
+@dp.message(F.text == BACK)
+async def back_to_deck(msg: Message):
+    await msg.answer("OK.", reply_markup=DECK)
+
+
+@dp.message(Command("removeuser"), is_admin)
+async def cmd_removeuser(msg: Message, command: CommandObject, bot: Bot):
+    arg = (command.args or "").strip()
+    if not arg.isdigit():
+        return await msg.answer("Use /removeuser <telegram id>. /users lists the ids.")
+    user_id = int(arg)
+    try:
+        removed = users.remove(user_id)
+    except ValueError as e:
+        return await msg.answer(str(e))
+    if not removed:
+        return await msg.answer(f"{user_id} isn't a user.")
+    if task := timers.pop((user_id, user_id), None):  # their private chat with the bot
+        task.cancel()
+    await drop_session(dp.fsm.get_context(bot, chat_id=user_id, user_id=user_id))
+    await msg.answer(f"Removed {user_id}. Their open session, if any, was dropped.")
+
+
+@dp.message(Command("users"), is_admin)
+async def cmd_users(msg: Message):
+    rows = users.all_users()
+    names = {r["id"]: r["name"] for r in rows}
+    lines = [f"{users.owner}: admin, owner"]
+    for r in rows:
+        by = "owner" if r["added_by"] == users.owner else names.get(r["added_by"]) or r["added_by"]
+        lines.append(f"{r['name'] or 'no name'} ({r['id']}): {r['role']}, added by {by} on {r['added_at'][:10]}")
+    await msg.answer("\n".join(lines))
+
+
+@dp.message(Command("adduser", "removeuser", "users"))
+async def not_admin(msg: Message):
+    await msg.answer("Only admins can manage users.")
 
 
 @dp.message(cmd("done"), MixFlow.waiting_audio)
@@ -636,9 +746,10 @@ async def no_session(msg: Message):
 
 async def main():
     logging.basicConfig(level=logging.INFO)
-    allowed = {int(x) for x in os.environ["ALLOWED_USERS"].split(",") if x.strip()}
-    dp.message.filter(F.from_user.id.in_(allowed))  # URLs make the Pi fetch things, so keep strangers out
-    dp.callback_query.filter(F.from_user.id.in_(allowed))
+    owner = os.environ.get("OWNER_ID", "").strip()
+    if not owner.isdigit():
+        raise SystemExit("OWNER_ID is not set: put your Telegram id in .env (see .env.example).")
+    users.init(os.environ.get("USERS_DB", "/data/users.db"), int(owner))
     await dp.start_polling(Bot(os.environ["BOT_TOKEN"]))
 
 

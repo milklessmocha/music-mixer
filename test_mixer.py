@@ -1,6 +1,7 @@
 """Self-check: python test_mixer.py"""
 import asyncio
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -14,9 +15,31 @@ import bot
 import meta
 import mixer
 import suggest
+import users
 from bot import default_fade, formats_keyboard, parse_name, parse_period, probe_duration
 
 meta.SOURCES = {}  # no network in tests; the song info cases below install fakes
+
+# users: the owner is always admin; others are stored with a role; ALLOWED_USERS is imported once into an empty store
+with tempfile.TemporaryDirectory() as d:
+    os.environ["ALLOWED_USERS"] = "5, 6,junk,1"
+    users.init(f"{d}/users.db", 1)
+    assert users.role(1) == "admin" and users.role(5) == users.role(6) == "user" and users.role(2) is None
+    assert users.add(2, "admin", "Ann", 1) is None and users.role(2) == "admin"
+    assert users.add(2, "user", None, 1) == "admin" and users.role(2) == "user"
+    assert [r["name"] for r in users.all_users() if r["id"] == 2] == ["Ann"]  # a role change keeps the name
+    for bad in (lambda: users.add(1, "user", None, 2), lambda: users.remove(1), lambda: users.add(3, "guest", None, 1)):
+        try:
+            bad()
+            raise AssertionError("accepted")
+        except ValueError:
+            pass
+    assert users.remove(5) and not users.remove(5) and users.role(5) is None
+    os.environ["ALLOWED_USERS"] = "8"
+    users.init(f"{d}/users.db", 1)  # reopened: everything kept, nothing imported into a store that has users
+    assert users.role(2) == "user" and users.role(6) == "user" and users.role(8) is None
+    del os.environ["ALLOWED_USERS"]
+users.init(":memory:", 7)  # the bot tests below talk as user 7, the owner
 
 
 def rejects(text, duration=200):
@@ -515,4 +538,74 @@ with tempfile.TemporaryDirectory() as d:
     finally:
         bot.yt_dlp.YoutubeDL = real
 
+
+# user management through the real dispatcher: strangers are ignored, admins add/remove, plain users can't
+async def user_admin():
+    from aiogram import Bot
+    from aiogram.client.session.base import BaseSession
+    from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+    from aiogram.methods import GetChat, SendMessage
+    from aiogram.types import Chat, Message, SharedUser, Update, User, UsersShared
+
+    sent = []
+
+    class OfflineSession(BaseSession):  # records every API call; nothing reaches Telegram
+        async def make_request(self, bot, method, timeout=None):
+            sent.append(method)
+            if isinstance(method, GetChat):
+                raise TelegramBadRequest(method, "chat not found")
+            if isinstance(method, SendMessage) and method.chat_id == 42 and "access" in method.text:  # never opened it
+                raise TelegramForbiddenError(method, "bot can't initiate conversation with a user")
+            return Message(message_id=1, date=0, chat=Chat(id=1, type="private"), text="x")
+
+        async def stream_content(self, *a, **k):
+            yield b""
+
+        async def close(self):
+            pass
+
+    tg = Bot("1:x", session=OfflineSession())
+
+    async def say(user_id, text=None, **extra):
+        """Send a message as user_id; returns the bot's replies to that chat."""
+        msg = Message(message_id=1, date=0, chat=Chat(id=user_id, type="private"), text=text,
+                      from_user=User(id=user_id, is_bot=False, first_name="u"), **extra)
+        start = len(sent)
+        await bot.dp.feed_update(tg, Update(update_id=1, message=msg))
+        return [m for m in sent[start:] if isinstance(m, SendMessage) and m.chat_id == user_id]
+
+    state42 = bot.dp.fsm.get_context(tg, chat_id=42, user_id=42)
+    assert await say(42, "/mix") == [] and await state42.get_state() is None  # a stranger gets nothing
+    reply = await say(7, "/adduser 42")
+    assert users.role(42) == "user" and "Added 42 as user" in reply[0].text and "haven't opened" in reply[0].text
+    await say(42, "/mix")
+    assert await state42.get_state() == bot.MixFlow.waiting_audio
+    assert [m.text for m in await say(42, "/adduser 43")] == ["Only admins can manage users."]
+    assert users.role(43) is None
+    assert (await say(7, "/adduser 42 admin"))[0].text == "42 was user, now admin."
+    assert (await say(7, "/adduser 42 boss"))[0].text.startswith("Use /adduser")
+    assert (await say(7, "/adduser 7"))[0].text == "That's the owner, who is always an admin."
+
+    picker = (await say(7, "/adduser"))[0].reply_markup
+    assert picker.keyboard[0][0].request_users is not None
+    shared = UsersShared(request_id=1, users=[SharedUser(user_id=50, first_name="Bo"), SharedUser(user_id=51)])
+    reply = await say(7, users_shared=shared)
+    assert users.role(50) == users.role(51) == "user" and reply[0].reply_markup is bot.DECK
+    assert "Added Bo (50) as user. They got a message" in reply[0].text and "Added 51 as user" in reply[0].text
+    assert any(isinstance(m, SendMessage) and m.chat_id == 50 and "access" in m.text for m in sent)  # Bo was told
+
+    listing = (await say(7, "/users"))[0].text
+    assert listing.startswith("7: admin, owner") and "Bo (50): user, added by owner" in listing, listing
+    assert "Admin:" in (await say(7, "/help"))[0].text and "Admin:" not in (await say(50, "/help"))[0].text
+
+    assert (await say(7, "/removeuser 42"))[0].text.startswith("Removed 42")
+    assert users.role(42) is None and await state42.get_state() is None  # their /mix session is gone
+    assert await say(42, "/mix") == []
+    assert (await say(7, "/removeuser 7"))[0].text == "The owner can't be removed."
+    assert (await say(7, "/removeuser 42"))[0].text == "42 isn't a user."
+    for task in bot.timers.values():
+        task.cancel()
+
+
+asyncio.run(user_admin())
 print("ok")
